@@ -1,4 +1,4 @@
-# YT Lecture RAG
+# YT Revisor RAG
 
 Ask a question in Hinglish/English -> grounded answer + links that jump to the exact second in your lecture.
 
