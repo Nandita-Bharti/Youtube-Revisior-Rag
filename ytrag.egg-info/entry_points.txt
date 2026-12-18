@@ -1,0 +1,2 @@
+[console_scripts]
+ytrag = ytrag.cli:app

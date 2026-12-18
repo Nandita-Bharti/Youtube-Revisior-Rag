@@ -1,0 +1,87 @@
+"""retrieve -> grounded answer + citations. Refuses (without calling the LLM) when retrieval is junk."""
+from __future__ import annotations
+import json
+import re
+import urllib.request
+
+from .config import (LLM_BACKEND, GEMINI_LLM_MODEL, ANTHROPIC_MODEL, OLLAMA_MODEL,
+                     GEMINI_API_KEY, TOP_K, MAX_DISTANCE, INSTRUCTOR)
+from .index import search
+
+REFUSAL = "Ye topic in lectures me cover nahi hua."
+
+PROMPT = """You are answering using ONLY the transcript excerpts below, which come from
+{who}'s DSA lectures. The transcripts are auto-generated and may contain
+minor errors - read past obvious mis-transcriptions of technical terms.
+
+Rules:
+- Answer only from the excerpts. If they don't cover it, say exactly:
+  "{refusal}"
+- Cite with [1], [2] inline.
+- Match the language of the question (Hinglish question -> Hinglish answer).
+- 4-6 sentences max.
+
+EXCERPTS
+{excerpts}
+
+QUESTION: {question}"""
+
+
+def _llm(prompt: str) -> str:
+    if LLM_BACKEND == "anthropic":
+        import anthropic
+        msg = anthropic.Anthropic().messages.create(
+            model=ANTHROPIC_MODEL, max_tokens=600, temperature=0.2,
+            messages=[{"role": "user", "content": prompt}])
+        return msg.content[0].text
+    if LLM_BACKEND == "ollama":
+        req = urllib.request.Request(
+            "http://localhost:11434/api/generate",
+            data=json.dumps({"model": OLLAMA_MODEL, "prompt": prompt, "stream": False,
+                             "options": {"temperature": 0.2}}).encode(),
+            headers={"Content-Type": "application/json"})
+        return json.loads(urllib.request.urlopen(req, timeout=120).read())["response"]
+    from google import genai
+    from google.genai import types
+    client = genai.Client(api_key=GEMINI_API_KEY or None)
+    r = client.models.generate_content(
+        model=GEMINI_LLM_MODEL, contents=prompt,
+        config=types.GenerateContentConfig(temperature=0.2))
+    return r.text or ""
+
+
+def _refuse() -> dict:
+    return {"answer": REFUSAL, "citations": [], "grounded": False}
+
+
+def answer(question: str, top_k: int = TOP_K) -> dict:
+    # Guard 1: drop weak matches. If nothing survives, never call the LLM -
+    # it knows DSA and would happily attach your timestamps to its own knowledge.
+    hits = [(c, d) for c, d in search(question, top_k) if d <= MAX_DISTANCE]
+    if not hits:
+        return _refuse()
+
+    excerpts = "\n\n".join(f'[{i}] "{c.video_title}" @ {c.timestamp}\n{c.text}'
+                           for i, (c, _) in enumerate(hits, 1))
+    text = _llm(PROMPT.format(who=INSTRUCTOR, refusal=REFUSAL, excerpts=excerpts,
+                              question=question)).strip()
+    if REFUSAL.lower() in text.lower():
+        return _refuse()
+
+    # Only cite what the model actually referenced; renumber to 1..k in order of appearance.
+    order: list[int] = []
+    for m in re.finditer(r"\[(\d+)\]", text):
+        n = int(m.group(1))
+        if 1 <= n <= len(hits) and n not in order:
+            order.append(n)
+    if not order:
+        order = [1]
+    remap = {old: new for new, old in enumerate(order, 1)}
+    text = re.sub(r"\[(\d+)\]",
+                  lambda m: f"[{remap[int(m.group(1))]}]" if int(m.group(1)) in remap else "", text)
+    citations = []
+    for old in order:
+        c = hits[old - 1][0]
+        citations.append({"title": c.video_title, "timestamp": c.timestamp, "url": c.url,
+                          "start_sec": c.seek_sec, "video_id": c.video_id})
+    return {"answer": text, "citations": citations, "grounded": True}

@@ -1,0 +1,9 @@
+# core (enough to deploy with YTRAG_EMBED=gemini)
+yt-dlp
+chromadb
+google-genai
+fastapi
+uvicorn
+typer
+rich
+anthropic   # only if YTRAG_LLM=anthropic

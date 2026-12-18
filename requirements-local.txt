@@ -1,0 +1,5 @@
+# heavy, local-only: transcription + local embeddings
+-r requirements.txt
+mlx-whisper; sys_platform == "darwin" and platform_machine == "arm64"
+faster-whisper; sys_platform != "darwin"
+sentence-transformers
