@@ -37,7 +37,12 @@ def upsert_chunks(chunks: list[Chunk]) -> None:
     col, emb = get_collection(), get_embedder()
     for i in range(0, len(chunks), 500):
         batch = chunks[i:i + 500]
-        col.upsert(  # upsert, not add: re-ingesting is idempotent
+        # skip chunks already indexed: saves API quota on re-runs
+        have = set(col.get(ids=[c.chunk_id for c in batch])["ids"])
+        batch = [c for c in batch if c.chunk_id not in have]
+        if not batch:
+            continue
+        col.upsert(
             ids=[c.chunk_id for c in batch],
             documents=[c.text for c in batch],
             metadatas=[c.metadata() for c in batch],

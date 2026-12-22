@@ -43,20 +43,25 @@ class GeminiEmbedder:
 
     def _embed(self, texts: list[str], task: str) -> list[list[float]]:
         out: list[list[float]] = []
-        for i in range(0, len(texts), 64):
-            batch = texts[i:i + 64]
-            for attempt in range(5):  # free tier rate-limits; back off and retry
+        BATCH = 40  # free tier allows ~100 texts per minute
+        for i in range(0, len(texts), BATCH):
+            batch = texts[i:i + BATCH]
+            for attempt in range(8):
                 try:
                     res = self.client.models.embed_content(
                         model=GEMINI_EMBED_MODEL, contents=batch,
-                        config=self._types.EmbedContentConfig(task_type=task, output_dimensionality=self.dim))
+                        config=self._types.EmbedContentConfig(
+                            task_type=task, output_dimensionality=self.dim))
                     break
-                except Exception:
-                    if attempt == 4:
+                except Exception as e:
+                    if attempt == 7:
                         raise
-                    time.sleep(2 ** attempt * 2)
-            # truncated (MRL) dims are not unit-length -> normalise
-            out.extend(_unit(list(e.values)) for e in res.embeddings)
+                    limited = "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e)
+                    time.sleep(20 if limited else 2 ** attempt)
+            # truncated dims are not unit-length -> normalise
+            out.extend(_unit(list(v.values)) for v in res.embeddings)
+            if i + BATCH < len(texts):
+                time.sleep(30)  # stay under the per-minute limit
         return out
 
     # wrong task_type = silently worse results, so keep these two distinct

@@ -1,7 +1,9 @@
 """retrieve -> grounded answer + citations. Refuses (without calling the LLM) when retrieval is junk."""
 from __future__ import annotations
 import json
+import os
 import re
+import time
 import urllib.request
 
 from .config import (LLM_BACKEND, GEMINI_LLM_MODEL, ANTHROPIC_MODEL, OLLAMA_MODEL,
@@ -9,6 +11,10 @@ from .config import (LLM_BACKEND, GEMINI_LLM_MODEL, ANTHROPIC_MODEL, OLLAMA_MODE
 from .index import search
 
 REFUSAL = "Ye topic in lectures me cover nahi hua."
+
+# If the main model is overloaded or the name is wrong, try these in order.
+FALLBACK_MODELS = [m.strip() for m in os.getenv(
+    "YTRAG_GEMINI_FALLBACKS", "gemini-flash-latest,gemini-flash-lite-latest").split(",") if m.strip()]
 
 PROMPT = """You are answering using ONLY the transcript excerpts below, which come from
 {who}'s DSA lectures. The transcripts are auto-generated and may contain
@@ -27,6 +33,37 @@ EXCERPTS
 QUESTION: {question}"""
 
 
+def _gemini(prompt: str) -> str:
+    from google import genai
+    from google.genai import errors, types
+    client = genai.Client(api_key=GEMINI_API_KEY or None)
+    models = [GEMINI_LLM_MODEL] + [m for m in FALLBACK_MODELS if m != GEMINI_LLM_MODEL]
+    last: Exception | None = None
+    for model in models:
+        for attempt in range(3):
+            try:
+                r = client.models.generate_content(
+                    model=model, contents=prompt,
+                    config=types.GenerateContentConfig(temperature=0.2))
+                text = r.text or ""
+                if text:
+                    return text
+                raise RuntimeError("model returned an empty answer")
+            except (errors.ServerError, errors.ClientError) as e:
+                last = e
+                code = getattr(e, "code", None)
+                if code == 404:      # unknown model name -> go to the next model
+                    print(f"[{model}] not found, trying next model")
+                    break
+                if code not in (429, 500, 503, 504):
+                    raise
+                print(f"[{model}] busy ({code}), retry {attempt + 1}/3")
+                time.sleep(4 * (attempt + 1))
+        else:
+            print(f"[{model}] still busy, trying next model")
+    raise last if last else RuntimeError("no Gemini model available")
+
+
 def _llm(prompt: str) -> str:
     if LLM_BACKEND == "anthropic":
         import anthropic
@@ -41,13 +78,7 @@ def _llm(prompt: str) -> str:
                              "options": {"temperature": 0.2}}).encode(),
             headers={"Content-Type": "application/json"})
         return json.loads(urllib.request.urlopen(req, timeout=120).read())["response"]
-    from google import genai
-    from google.genai import types
-    client = genai.Client(api_key=GEMINI_API_KEY or None)
-    r = client.models.generate_content(
-        model=GEMINI_LLM_MODEL, contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.2))
-    return r.text or ""
+    return _gemini(prompt)
 
 
 def _refuse() -> dict:
@@ -55,7 +86,7 @@ def _refuse() -> dict:
 
 
 def answer(question: str, top_k: int = TOP_K) -> dict:
-    # Guard 1: drop weak matches. If nothing survives, never call the LLM -
+    # Guard: drop weak matches. If nothing survives, never call the LLM -
     # it knows DSA and would happily attach your timestamps to its own knowledge.
     hits = [(c, d) for c, d in search(question, top_k) if d <= MAX_DISTANCE]
     if not hits:
