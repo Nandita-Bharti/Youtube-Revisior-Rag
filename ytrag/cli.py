@@ -58,16 +58,25 @@ def ingest(
 
 @app.command()
 def ask(question: str, k: int = typer.Option(6, "--k")):
-    """Ask a question. Prints the answer and clickable timestamp links."""
+    """Ask a question. Streams the answer, then prints clickable timestamp links."""
     from .answer import answer
-    r = answer(question, k)
+    printed: list[str] = []
+
+    def show(tok: str) -> None:
+        printed.append(tok)
+        print(tok, end="", flush=True)
+
     console.print()
-    console.print(Text(r["answer"]))
+    r = answer(question, k, on_token=show)
+    if printed:
+        print()
+    else:  # refused before the LLM was called
+        console.print(Text(r["answer"]))
     if r["citations"]:
         console.print("\n[bold]Sources[/bold]")
-        for i, c in enumerate(r["citations"], 1):
-            console.print(f"  {i}. [link={c['url']}]{escape(c['title'])} @ {c['timestamp']}[/link]  [dim]{c['url']}[/dim]", highlight=False)
-    elif not r["grounded"]:
+        for c in r["citations"]:
+            console.print(f"  [{c['n']}] [link={c['url']}]{escape(c['title'])} @ {c['timestamp']}[/link]\n      [dim]{c['url']}[/dim]", highlight=False)
+    elif not r["grounded"] and not printed:
         console.print("[dim](nothing in the lectures matched closely enough)[/dim]")
 
 

@@ -14,7 +14,7 @@ REFUSAL = "Ye topic in lectures me cover nahi hua."
 
 # If the main model is overloaded or the name is wrong, try these in order.
 FALLBACK_MODELS = [m.strip() for m in os.getenv(
-    "YTRAG_GEMINI_FALLBACKS", "gemini-flash-latest,gemini-flash-lite-latest").split(",") if m.strip()]
+    "YTRAG_GEMINI_FALLBACKS", "gemini-3.7-flash,gemini-2.5-flash").split(",") if m.strip()]
 
 PROMPT = """You are answering using ONLY the transcript excerpts below, which come from
 {who}'s DSA lectures. The transcripts are auto-generated and may contain
@@ -33,23 +33,27 @@ EXCERPTS
 QUESTION: {question}"""
 
 
-def _gemini(prompt: str) -> str:
+def _gemini_stream(prompt: str):
     from google import genai
     from google.genai import errors, types
     client = genai.Client(api_key=GEMINI_API_KEY or None)
+    cfg = types.GenerateContentConfig(temperature=0.2)
     models = [GEMINI_LLM_MODEL] + [m for m in FALLBACK_MODELS if m != GEMINI_LLM_MODEL]
     last: Exception | None = None
     for model in models:
         for attempt in range(3):
+            started = False
             try:
-                r = client.models.generate_content(
-                    model=model, contents=prompt,
-                    config=types.GenerateContentConfig(temperature=0.2))
-                text = r.text or ""
-                if text:
-                    return text
+                for chunk in client.models.generate_content_stream(model=model, contents=prompt, config=cfg):
+                    if chunk.text:
+                        started = True
+                        yield chunk.text
+                if started:
+                    return
                 raise RuntimeError("model returned an empty answer")
             except (errors.ServerError, errors.ClientError) as e:
+                if started:          # failed halfway through an answer: can't restart cleanly
+                    raise
                 last = e
                 code = getattr(e, "code", None)
                 if code == 404:      # unknown model name -> go to the next model
@@ -64,28 +68,32 @@ def _gemini(prompt: str) -> str:
     raise last if last else RuntimeError("no Gemini model available")
 
 
-def _llm(prompt: str) -> str:
+def _llm_stream(prompt: str):
     if LLM_BACKEND == "anthropic":
         import anthropic
-        msg = anthropic.Anthropic().messages.create(
-            model=ANTHROPIC_MODEL, max_tokens=600, temperature=0.2,
-            messages=[{"role": "user", "content": prompt}])
-        return msg.content[0].text
+        with anthropic.Anthropic().messages.stream(
+                model=ANTHROPIC_MODEL, max_tokens=600, temperature=0.2,
+                messages=[{"role": "user", "content": prompt}]) as s:
+            yield from s.text_stream
+        return
     if LLM_BACKEND == "ollama":
         req = urllib.request.Request(
             "http://localhost:11434/api/generate",
             data=json.dumps({"model": OLLAMA_MODEL, "prompt": prompt, "stream": False,
                              "options": {"temperature": 0.2}}).encode(),
             headers={"Content-Type": "application/json"})
-        return json.loads(urllib.request.urlopen(req, timeout=120).read())["response"]
-    return _gemini(prompt)
+        yield json.loads(urllib.request.urlopen(req, timeout=120).read())["response"]
+        return
+    yield from _gemini_stream(prompt)
 
 
 def _refuse() -> dict:
     return {"answer": REFUSAL, "citations": [], "grounded": False}
 
 
-def answer(question: str, top_k: int = TOP_K) -> dict:
+def answer(question: str, top_k: int = TOP_K, on_token=None) -> dict:
+    """on_token(str): called with each piece of the answer as it streams (CLI).
+    Without it (web API, eval) the answer is returned whole, with citations renumbered 1..k."""
     # Guard: drop weak matches. If nothing survives, never call the LLM -
     # it knows DSA and would happily attach your timestamps to its own knowledge.
     hits = [(c, d) for c, d in search(question, top_k) if d <= MAX_DISTANCE]
@@ -94,12 +102,18 @@ def answer(question: str, top_k: int = TOP_K) -> dict:
 
     excerpts = "\n\n".join(f'[{i}] "{c.video_title}" @ {c.timestamp}\n{c.text}'
                            for i, (c, _) in enumerate(hits, 1))
-    text = _llm(PROMPT.format(who=INSTRUCTOR, refusal=REFUSAL, excerpts=excerpts,
-                              question=question)).strip()
+    prompt = PROMPT.format(who=INSTRUCTOR, refusal=REFUSAL, excerpts=excerpts, question=question)
+
+    parts: list[str] = []
+    for tok in _llm_stream(prompt):
+        parts.append(tok)
+        if on_token:
+            on_token(tok)
+    text = "".join(parts).strip()
     if REFUSAL.lower() in text.lower():
         return _refuse()
 
-    # Only cite what the model actually referenced; renumber to 1..k in order of appearance.
+    # Only cite what the model actually referenced.
     order: list[int] = []
     for m in re.finditer(r"\[(\d+)\]", text):
         n = int(m.group(1))
@@ -107,12 +121,16 @@ def answer(question: str, top_k: int = TOP_K) -> dict:
             order.append(n)
     if not order:
         order = [1]
-    remap = {old: new for new, old in enumerate(order, 1)}
-    text = re.sub(r"\[(\d+)\]",
-                  lambda m: f"[{remap[int(m.group(1))]}]" if int(m.group(1)) in remap else "", text)
+    if on_token:
+        # text is already on screen, so keep the model's own numbers
+        labels = {old: old for old in order}
+    else:
+        labels = {old: new for new, old in enumerate(order, 1)}
+        text = re.sub(r"\[(\d+)\]",
+                      lambda m: f"[{labels[int(m.group(1))]}]" if int(m.group(1)) in labels else "", text)
     citations = []
     for old in order:
         c = hits[old - 1][0]
-        citations.append({"title": c.video_title, "timestamp": c.timestamp, "url": c.url,
-                          "start_sec": c.seek_sec, "video_id": c.video_id})
+        citations.append({"n": labels[old], "title": c.video_title, "timestamp": c.timestamp,
+                          "url": c.url, "start_sec": c.seek_sec, "video_id": c.video_id})
     return {"answer": text, "citations": citations, "grounded": True}

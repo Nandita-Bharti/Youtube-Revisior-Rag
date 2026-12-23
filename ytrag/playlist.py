@@ -1,5 +1,4 @@
 from pathlib import Path
-
 from .config import AUDIO_DIR
 from .models import Video
 

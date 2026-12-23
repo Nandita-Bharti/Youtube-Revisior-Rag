@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .venv/
 .env
+*.egg-info/
+answer.txt
+test_models.py
